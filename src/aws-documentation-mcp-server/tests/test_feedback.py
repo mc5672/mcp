@@ -506,8 +506,8 @@ class TestHardening:
         'path',
         [
             '/notes/123456789012/page.html',
-            '/a/b/c/d/e/f/g/h/i.html',
-            f'/{"x" * 65}.html',
+            '/a/b/c/d/e/f/g/h/i/j/k/l/m.html',
+            f'/{"x" * 129}.html',
             '/jane%40example.com/page.html',
         ],
     )
@@ -522,6 +522,9 @@ class TestHardening:
             '/cli/latest/reference/s3api/put-object.html',
             '/AmazonS3/latest/API/API_PutObject.html',
             '/sdk-for-javascript/v3/developer-guide/welcome.html',
+            '/AWSCloudFormation/latest/TemplateReference/'
+            'aws-properties-elasticloadbalancingv2-targetgroup-targetgroupattribute.html',
+            '/AWSJavaSDK/latest/javadoc/com/amazonaws/services/dynamodbv2/model/AttributeValue.html',
         ):
             url = f'https://docs.aws.amazon.com{path}'
             assert normalize_page_url(url) == url
