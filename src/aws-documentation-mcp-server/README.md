@@ -115,6 +115,8 @@ or docker after a successful `docker build -t mcp/aws-documentation .`:
 | `FASTMCP_LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL) | `WARNING` |
 | `AWS_DOCUMENTATION_PARTITION` | AWS partition (`aws` or `aws-cn`) | `aws` |
 | `MCP_USER_AGENT` | Custom User-Agent string for HTTP requests | Chrome-based default |
+| `AWS_DOCS_FEEDBACK_ENDPOINT` | https endpoint that receives `report_documentation_issue` reports; the tool is only available when set | Unset (disabled) |
+| `AWS_DOCS_FEEDBACK_AUTH_COMMAND` | Command (run without a shell) that prints `{"headers": {...}}`; the headers are added to each report, and the command runs again once if the endpoint answers 307 or 401 | Unset |
 
 ### Corporate Network Support
 
@@ -177,6 +179,14 @@ Gets content recommendations for an AWS documentation page.
 
 ```python
 recommend(url: str) -> list[dict]
+```
+
+### report_documentation_issue (global only, opt-in)
+
+Reports a problem with an AWS documentation page. Available only when `AWS_DOCS_FEEDBACK_ENDPOINT` is set. The user is shown the exact report and must approve it before anything is sent; clients that cannot ask the user (no MCP elicitation support) send nothing.
+
+```python
+report_documentation_issue(page_url: str, reason: str, task: str | None = None) -> str
 ```
 
 ### get_available_services (China only)

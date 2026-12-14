@@ -17,6 +17,17 @@ import httpx
 import json
 import re
 import uuid
+from awslabs.aws_documentation_mcp_server.feedback import (
+    FeedbackError,
+    FeedbackSender,
+    Reason,
+    ask_approval,
+    build_report,
+    client_identity,
+    feedback_auth_command,
+    feedback_endpoint,
+    supports_approval,
+)
 
 # Import models
 from awslabs.aws_documentation_mcp_server.models import (
@@ -738,6 +749,82 @@ async def recommend(
     results = parse_recommendation_results(data)
     logger.debug(f'Found {len(results)} recommendations for: {url_str}')
     return results
+
+
+async def report_documentation_issue(
+    ctx: Context,
+    page_url: str = Field(description='URL of the AWS documentation page that has the problem'),
+    reason: Reason = Field(description='The kind of problem'),
+    task: Optional[str] = Field(
+        default=None,
+        description='What you were trying to do and what went wrong, at most 1,000 bytes',
+    ),
+) -> str:
+    """Report a problem with an AWS documentation page, after the user approves the report.
+
+    ## Usage
+
+    Use this tool when an AWS documentation page failed you: a documented step is missing, a
+    parameter or command no longer works, the content is outdated, a link is broken, or the page
+    contradicts the API. The user sees the exact report and must approve it before anything is
+    sent.
+
+    ## Reasons
+
+    - missing-step: A step needed to complete the task is not on the page
+    - wrong-parameter: A documented parameter, flag or value is rejected
+    - outdated: The page describes behavior that has changed
+    - broken-link: A link on the page does not resolve
+    - contradicts-api: The page disagrees with the API or CLI reference
+    - other: Anything else
+
+    ## Writing the task
+
+    - State what you tried, what the page said, and what actually happened
+    - Quote the failing command or error message when it helps
+    - Never include credentials, account IDs, personal data or proprietary code
+
+    Args:
+        ctx: MCP context for logging and error handling
+        page_url: URL of the AWS documentation page that has the problem
+        reason: The kind of problem
+        task: What you were trying to do and what went wrong
+
+    Returns:
+        Whether the report was sent
+    """
+    client_name, client_version = client_identity(ctx)
+    try:
+        report = build_report(
+            reason, str(page_url), task, SESSION_UUID, client_name, client_version
+        )
+    except FeedbackError as e:
+        await ctx.error(str(e))
+        return f'Report not sent: {e}'
+    if not supports_approval(ctx):
+        return (
+            'Report not sent: this client cannot ask the user to approve it. Share the problem '
+            'with the user instead.'
+        )
+    if not await ask_approval(ctx, report):
+        return 'Report not sent: the user did not approve it.'
+    try:
+        await FEEDBACK_SENDER.send(report)  # type: ignore[union-attr]
+    except FeedbackError as e:
+        logger.warning(f'Documentation issue report not sent: {e}')
+        await ctx.error(str(e))
+        return f'Report not sent: {e}'
+    return 'Report sent. Thank you.'
+
+
+FEEDBACK_ENDPOINT = feedback_endpoint()
+FEEDBACK_SENDER = (
+    FeedbackSender(FEEDBACK_ENDPOINT, feedback_auth_command(), DEFAULT_USER_AGENT)
+    if FEEDBACK_ENDPOINT
+    else None
+)
+if FEEDBACK_SENDER:
+    mcp.tool()(report_documentation_issue)
 
 
 def main():
