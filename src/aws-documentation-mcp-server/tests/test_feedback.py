@@ -32,7 +32,8 @@ from awslabs.aws_documentation_mcp_server.feedback import (
     run_auth_command,
     supports_approval,
 )
-from mcp import types
+from mcp import Client, types
+from mcp.server.mcpserver import MCPServer
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -291,20 +292,11 @@ class TestSender:
                 await sender.send(_report())
 
 
-def _ctx(elicitation=True, approval='accept'):
-    ctx = MagicMock()
-    ctx.error = AsyncMock()
-    ctx.session.client_capabilities = types.ClientCapabilities(
-        elicitation=types.ElicitationCapability() if elicitation else None
-    )
-    ctx.session.client_params.client_info.name = 'claude-code'
-    ctx.session.client_params.client_info.version = '2.1.0'
-    ctx.elicit = AsyncMock(return_value=MagicMock(action=approval))
-    return ctx
+MODES = ['legacy', '2026-07-28']
 
 
-class TestTool:
-    """Nothing is sent without the user's approval."""
+class TestProtocol:
+    """The approval round-trips over a real client in every protocol era."""
 
     @pytest.fixture
     def sender(self):
@@ -313,61 +305,79 @@ class TestTool:
         with patch.object(server_aws, 'FEEDBACK_SENDER', mock):
             yield mock
 
-    async def _call(self, ctx, page_url=PAGE):
-        return await server_aws.report_documentation_issue(
-            ctx, page_url=page_url, reason='outdated', task='step 3 fails'
-        )
+    async def _call(self, mode, action='accept', page_url=PAGE, elicitation=True):
+        server = MCPServer('test')
+        server.tool()(server_aws.report_documentation_issue)
+        asked = []
 
+        async def answer(context, params):
+            asked.append(params.message)
+            content = {} if action == 'accept' else None
+            return types.ElicitResult(action=action, content=content)  # type: ignore[arg-type]
+
+        async with Client(
+            server, mode=mode, elicitation_callback=answer if elicitation else None
+        ) as client:
+            result = await client.call_tool(
+                'report_documentation_issue',
+                {'page_url': page_url, 'reason': 'outdated', 'task': 'step 3 fails'},
+            )
+        content = result.content[0]
+        assert isinstance(content, types.TextContent)
+        return content.text, asked
+
+    @pytest.mark.parametrize('mode', MODES)
     @pytest.mark.asyncio
-    async def test_sends_approved_report(self, sender):
-        """An approved report is sent with the client's identity and session."""
-        ctx = _ctx()
-        assert await self._call(ctx) == 'Report sent. Thank you.'
+    async def test_sends_approved_report(self, sender, mode):
+        """The user sees the report and an accepted report is sent."""
+        text, asked = await self._call(mode)
+        assert text == 'Report sent. Thank you.'
         sent = sender.send.await_args.args[0]
-        assert sent['clientName'] == 'claude-code'
-        assert sent['sessionId'] == server_aws.SESSION_UUID
-        assert sent['pageUrl'] in ctx.elicit.await_args.args[0]
+        assert asked == [approval_message(sent)]
 
-    @pytest.mark.parametrize('approval', ['decline', 'cancel'])
+    @pytest.mark.parametrize('mode', MODES)
+    @pytest.mark.parametrize('action', ['decline', 'cancel'])
     @pytest.mark.asyncio
-    async def test_does_not_send_without_approval(self, sender, approval):
+    async def test_does_not_send_without_approval(self, sender, mode, action):
         """Declining or cancelling sends nothing."""
-        result = await self._call(_ctx(approval=approval))
-        assert result.startswith('Report not sent')
+        text, _ = await self._call(mode, action=action)
+        assert text == 'Report not sent: the user did not approve it.'
         sender.send.assert_not_awaited()
 
+    @pytest.mark.parametrize('mode', MODES)
     @pytest.mark.asyncio
-    async def test_does_not_send_when_approval_is_malformed(self, sender):
-        """An accept that fails schema validation is treated as no."""
-        ctx = _ctx()
-        ctx.elicit.side_effect = RuntimeError('client error')
-        assert (await self._call(ctx)).startswith('Report not sent')
-        sender.send.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_does_not_send_when_client_cannot_ask(self, sender):
-        """A client without elicitation cannot approve, so nothing is sent."""
-        ctx = _ctx(elicitation=False)
-        assert (await self._call(ctx)).startswith('Report not sent')
-        ctx.elicit.assert_not_awaited()
-        sender.send.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_invalid_report_is_not_shown_or_sent(self, sender):
+    async def test_invalid_report_is_not_shown_or_sent(self, sender, mode):
         """Validation fails before the user is asked."""
-        ctx = _ctx()
-        result = await self._call(ctx, page_url='https://example.com/page.html')
-        assert result.startswith('Report not sent')
-        ctx.elicit.assert_not_awaited()
+        text, asked = await self._call(mode, page_url='https://example.com/page.html')
+        assert 'Report not sent: page_url' in text
+        assert asked == []
         sender.send.assert_not_awaited()
 
+    @pytest.mark.parametrize('mode', MODES)
     @pytest.mark.asyncio
-    async def test_send_failure_is_reported(self, sender):
+    async def test_does_not_send_when_client_cannot_ask(self, sender, mode):
+        """A client without elicitation cannot approve, so nothing is sent."""
+        text, _ = await self._call(mode, elicitation=False)
+        assert 'Report not sent: this client cannot ask the user' in text
+        sender.send.assert_not_awaited()
+
+    @pytest.mark.parametrize('mode', MODES)
+    @pytest.mark.asyncio
+    async def test_send_failure_is_reported(self, sender, mode):
         """A failed send tells the agent the report was not sent."""
         sender.send.side_effect = FeedbackError('The feedback endpoint returned HTTP 500')
-        assert (await self._call(_ctx())) == (
-            'Report not sent: The feedback endpoint returned HTTP 500'
-        )
+        text, _ = await self._call(mode)
+        assert text == 'Report not sent: The feedback endpoint returned HTTP 500'
+
+    @pytest.mark.parametrize('mode', MODES)
+    @pytest.mark.asyncio
+    async def test_approval_is_hidden_from_the_agent(self, mode):
+        """The agent cannot supply the approval as a tool argument."""
+        server = MCPServer('test')
+        server.tool()(server_aws.report_documentation_issue)
+        async with Client(server, mode=mode) as client:
+            tool = next(t for t in (await client.list_tools()).tools)
+        assert set(tool.input_schema['properties']) == {'page_url', 'reason', 'task'}
 
 
 class TestHardening:
@@ -428,8 +438,26 @@ class TestHardening:
     )
     def test_requires_form_elicitation(self, capability, expected):
         """Only clients that can show a form can approve."""
-        ctx = MagicMock()
+        ctx = MagicMock(protocol_version='2026-07-28')
         ctx.session.client_capabilities = types.ClientCapabilities(elicitation=capability)
+        assert supports_approval(ctx) is expected
+
+    @pytest.mark.parametrize(
+        'version, can_send_request, expected',
+        [
+            ('2026-07-28', False, True),
+            ('2025-11-25', True, True),
+            ('2025-11-25', False, False),
+            (None, False, False),
+        ],
+    )
+    def test_requires_a_way_to_deliver_the_form(self, version, can_send_request, expected):
+        """Before 2026-07-28 the form needs a channel for server-to-client requests."""
+        ctx = MagicMock(protocol_version=version)
+        ctx.session.client_capabilities = types.ClientCapabilities(
+            elicitation=types.ElicitationCapability()
+        )
+        ctx.session.can_send_request = can_send_request
         assert supports_approval(ctx) is expected
 
     @pytest.mark.asyncio

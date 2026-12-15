@@ -25,7 +25,7 @@ import re
 import shlex
 import unicodedata
 from loguru import logger
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import Context, Elicit
 from pydantic import BaseModel
 from typing import Dict, Literal, Optional, get_args
 from urllib.parse import urlsplit, urlunsplit
@@ -37,6 +37,7 @@ MAX_TASK_BYTES = 1000
 MAX_PAGE_URL_LENGTH = 512
 AUTH_COMMAND_TIMEOUT_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 10
+INPUT_REQUIRED_VERSION = '2026-07-28'
 DOCS_HOSTS = ('docs.aws.amazon.com', 'docs.aws.com')
 # The endpoint and these headers are always set by the tool, never by the auth command.
 RESERVED_HEADERS = ('content-type', 'user-agent', 'host', 'content-length')
@@ -51,7 +52,7 @@ class FeedbackError(Exception):
     """A report could not be sent; the message is safe to show the user."""
 
 
-class _Approval(BaseModel):
+class Approval(BaseModel):
     """Empty form: the user only accepts or declines."""
 
 
@@ -176,17 +177,15 @@ def supports_approval(ctx: Context) -> bool:
     capabilities = ctx.session.client_capabilities
     elicitation = capabilities.elicitation if capabilities else None
     # An elicitation capability with neither mode declared means form mode.
-    return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
-
-
-async def ask_approval(ctx: Context, report: Dict[str, str]) -> bool:
-    """Ask the user to approve the report; anything other than accept means no."""
-    try:
-        result = await ctx.elicit(approval_message(report), _Approval)
-    except Exception as e:
-        logger.warning(f'Approval request failed: {type(e).__name__}')
+    if elicitation is None or (elicitation.form is None and elicitation.url is not None):
         return False
-    return result.action == 'accept'
+    # From 2026-07-28 the form rides the tool result; before that it needs a server-to-client request.
+    return (ctx.protocol_version or '') >= INPUT_REQUIRED_VERSION or ctx.session.can_send_request
+
+
+def approval_request(report: Dict[str, str]) -> Elicit[Approval]:
+    """Return the form that shows the user the exact report."""
+    return Elicit(approval_message(report), Approval)
 
 
 def _valid_header(name: object, value: object) -> bool:

@@ -18,10 +18,11 @@ import json
 import re
 import uuid
 from awslabs.aws_documentation_mcp_server.feedback import (
+    Approval,
     FeedbackError,
     FeedbackSender,
     Reason,
-    ask_approval,
+    approval_request,
     build_report,
     client_identity,
     feedback_auth_command,
@@ -55,9 +56,17 @@ from awslabs.aws_documentation_mcp_server.util import (
     to_html_page_url,
 )
 from loguru import logger
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import (
+    AcceptedElicitation,
+    Context,
+    Elicit,
+    ElicitationResult,
+    MCPServer,
+    Resolve,
+)
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
-from typing import Any, Dict, List, Optional, Type, TypeVar
+from typing import Annotated, Any, Dict, List, Optional, Type, TypeVar
 
 
 SEARCH_API_URL = 'https://proxy.search.docs.aws.com/search'
@@ -751,8 +760,31 @@ async def recommend(
     return results
 
 
+def _report(ctx: Context, page_url: str, reason: str, task: Optional[str]) -> Dict[str, str]:
+    client_name, client_version = client_identity(ctx)
+    return build_report(reason, str(page_url), task, SESSION_UUID, client_name, client_version)
+
+
+def request_approval(
+    ctx: Context, page_url: str, reason: str, task: Optional[str]
+) -> Elicit[Approval]:
+    """Ask the user to approve the exact report before the tool body runs."""
+    # Must always ask or raise: a resolver's plain return value counts as an accepted answer.
+    try:
+        report = _report(ctx, page_url, reason, task)
+    except FeedbackError as e:
+        raise ToolError(f'Report not sent: {e}')
+    if not supports_approval(ctx):
+        raise ToolError(
+            'Report not sent: this client cannot ask the user to approve it. Share the problem '
+            'with the user instead.'
+        )
+    return approval_request(report)
+
+
 async def report_documentation_issue(
     ctx: Context,
+    approval: Annotated[ElicitationResult[Approval], Resolve(request_approval)],
     page_url: str = Field(description='URL of the AWS documentation page that has the problem'),
     reason: Reason = Field(description='The kind of problem'),
     task: Optional[str] = Field(
@@ -786,6 +818,7 @@ async def report_documentation_issue(
 
     Args:
         ctx: MCP context for logging and error handling
+        approval: The user's answer to the approval form, filled in by the server
         page_url: URL of the AWS documentation page that has the problem
         reason: The kind of problem
         task: What you were trying to do and what went wrong
@@ -793,21 +826,9 @@ async def report_documentation_issue(
     Returns:
         Whether the report was sent
     """
-    client_name, client_version = client_identity(ctx)
-    try:
-        report = build_report(
-            reason, str(page_url), task, SESSION_UUID, client_name, client_version
-        )
-    except FeedbackError as e:
-        await ctx.error(str(e))
-        return f'Report not sent: {e}'
-    if not supports_approval(ctx):
-        return (
-            'Report not sent: this client cannot ask the user to approve it. Share the problem '
-            'with the user instead.'
-        )
-    if not await ask_approval(ctx, report):
+    if not isinstance(approval, AcceptedElicitation):
         return 'Report not sent: the user did not approve it.'
+    report = _report(ctx, page_url, reason, task)
     try:
         await FEEDBACK_SENDER.send(report)  # type: ignore[union-attr]
     except FeedbackError as e:
