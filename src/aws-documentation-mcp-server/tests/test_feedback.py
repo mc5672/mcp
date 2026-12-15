@@ -525,6 +525,7 @@ class TestHardening:
             '/AWSCloudFormation/latest/TemplateReference/'
             'aws-properties-elasticloadbalancingv2-targetgroup-targetgroupattribute.html',
             '/AWSJavaSDK/latest/javadoc/com/amazonaws/services/dynamodbv2/model/AttributeValue.html',
+            '/linux/al2023/release-notes/relnotes-2023.6.20250317.html',
         ):
             url = f'https://docs.aws.amazon.com{path}'
             assert normalize_page_url(url) == url

@@ -72,7 +72,7 @@ _INVISIBLE_RANGES = (
 )
 _HIDDEN_CATEGORIES = ('Cc', 'Cf', 'Co', 'Cn', 'Cs', 'Zl', 'Zp')
 _PAGE_PATH = re.compile(r'(/[A-Za-z0-9._-]{1,128}){1,12}')
-_LONG_DIGIT_RUN = re.compile(r'[0-9]{8,}')
+_LONG_DIGIT_RUN = re.compile(r'[0-9]{10,}')
 
 
 def _is_hidden(c: str) -> bool:
