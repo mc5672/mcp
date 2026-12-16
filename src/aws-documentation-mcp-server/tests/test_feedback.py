@@ -190,6 +190,30 @@ class TestAuthCommand:
             await run_auth_command(command)
         assert 'a=1' not in str(error.value)
 
+    @pytest.mark.asyncio
+    async def test_failure_shows_the_command_error_message(self):
+        """A failing command can tell the user how to fix it."""
+        command = _auth_command('{"error": "No Midway session; run mwinit"}', exit_code=1)
+        with pytest.raises(FeedbackError, match='No Midway session; run mwinit'):
+            await run_auth_command(command)
+
+    @pytest.mark.parametrize(
+        'output',
+        [
+            '{"error": "a=1\\nsecret"}',
+            '{"error": "' + 'x' * 201 + '"}',
+            '{"error": "   "}',
+            '{"error": 1}',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unsafe_error_messages_are_not_shown(self, output):
+        """Only a short, single-line, printable message is echoed."""
+        with pytest.raises(FeedbackError) as error:
+            await run_auth_command(_auth_command(output, exit_code=1))
+        assert 'secret' not in str(error.value)
+        assert 'x' * 201 not in str(error.value)
+
 
 def _response(status):
     return httpx.Response(status, request=httpx.Request('POST', ENDPOINT))

@@ -14,7 +14,8 @@
 """Documentation issue reports, sent only with the user's approval.
 
 Disabled unless AWS_DOCS_FEEDBACK_ENDPOINT is set. AWS_DOCS_FEEDBACK_AUTH_COMMAND optionally names a
-command that prints {"headers": {...}} to stdout; those headers are added to the report request.
+command that prints {"headers": {...}} to stdout; those headers are added to the report request. On
+failure the command may exit non-zero and print {"error": "..."} to tell the user how to fix it.
 """
 
 import asyncio
@@ -36,6 +37,7 @@ AUTH_COMMAND_ENV = 'AWS_DOCS_FEEDBACK_AUTH_COMMAND'
 MAX_TASK_BYTES = 1000
 MAX_PAGE_URL_LENGTH = 512
 AUTH_COMMAND_TIMEOUT_SECONDS = 60
+MAX_AUTH_ERROR_LENGTH = 200
 REQUEST_TIMEOUT_SECONDS = 10
 INPUT_REQUIRED_VERSION = '2026-07-28'
 DOCS_HOSTS = ('docs.aws.amazon.com', 'docs.aws.com')
@@ -188,6 +190,22 @@ def approval_request(report: Dict[str, str]) -> Elicit[Approval]:
     return Elicit(approval_message(report), Approval)
 
 
+def _auth_error_message(stdout: bytes) -> Optional[str]:
+    """Return the command's own error message, if it printed a short plain one."""
+    try:
+        message = json.loads(stdout)['error']
+    except (ValueError, KeyError, TypeError):
+        return None
+    if (
+        not isinstance(message, str)
+        or not message.strip()
+        or len(message) > MAX_AUTH_ERROR_LENGTH
+        or not all(' ' <= c <= '~' for c in message)
+    ):
+        return None
+    return message.strip()
+
+
 def _valid_header(name: object, value: object) -> bool:
     return (
         isinstance(name, str)
@@ -220,6 +238,10 @@ async def run_auth_command(command: str) -> Dict[str, str]:
         await proc.wait()
         raise FeedbackError('The feedback auth command timed out')
     if proc.returncode != 0:
+        # Only an explicit error message is shown; anything else printed may carry credentials.
+        message = _auth_error_message(stdout)
+        if message:
+            raise FeedbackError(f'The feedback auth command failed: {message}')
         raise FeedbackError(
             f'The feedback auth command failed (exit code {proc.returncode}); run it in a '
             'terminal to see why'

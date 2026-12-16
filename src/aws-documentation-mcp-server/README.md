@@ -116,7 +116,7 @@ or docker after a successful `docker build -t mcp/aws-documentation .`:
 | `AWS_DOCUMENTATION_PARTITION` | AWS partition (`aws` or `aws-cn`) | `aws` |
 | `MCP_USER_AGENT` | Custom User-Agent string for HTTP requests | Chrome-based default |
 | `AWS_DOCS_FEEDBACK_ENDPOINT` | https endpoint that receives `report_documentation_issue` reports; the tool is only available when set | Unset (disabled) |
-| `AWS_DOCS_FEEDBACK_AUTH_COMMAND` | Command (run without a shell) that prints `{"headers": {...}}`; the headers are added to each report, and the command runs again once if the endpoint answers with a redirect or 401 (redirects are never followed) | Unset |
+| `AWS_DOCS_FEEDBACK_AUTH_COMMAND` | Command (run without a shell) that prints `{"headers": {...}}`; the headers are added to each report, and the command runs again once if the endpoint answers with a redirect or 401 (redirects are never followed). On failure it can exit non-zero and print `{"error": "..."}` (one line, at most 200 characters) to tell the user how to fix it | Unset |
 
 ### Corporate Network Support
 
