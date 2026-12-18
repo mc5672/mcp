@@ -116,7 +116,7 @@ or docker after a successful `docker build -t mcp/aws-documentation .`:
 | `AWS_DOCUMENTATION_PARTITION` | AWS partition (`aws` or `aws-cn`) | `aws` |
 | `MCP_USER_AGENT` | Custom User-Agent string for HTTP requests | Chrome-based default |
 | `AWS_DOCS_FEEDBACK_ENDPOINT` | https endpoint that receives `report_documentation_issue` reports; the tool is only available when set | Unset (disabled) |
-| `AWS_DOCS_FEEDBACK_AUTH_COMMAND` | Command (run without a shell) that prints `{"headers": {...}}`; the headers are added to each report, and the command runs again once if the endpoint answers with a redirect or 401 (redirects are never followed). On failure it can exit non-zero and print `{"error": "..."}` (one line, at most 200 characters) to tell the user how to fix it | Unset |
+| `AWS_DOCS_FEEDBACK_AUTH_COMMAND` | Command (split with POSIX shell quoting and run without a shell) that prints `{"headers": {...}}`; the headers are added to each report, and the command runs again once if the endpoint answers with a redirect or 401 (redirects are never followed). On failure it can exit non-zero and print `{"error": "..."}` (one line, at most 200 characters) to tell the user how to fix it | Unset |
 
 ### Corporate Network Support
 
@@ -183,11 +183,25 @@ recommend(url: str) -> list[dict]
 
 ### report_documentation_issue (global only, opt-in)
 
-Reports a problem with an AWS documentation page. Available only when `AWS_DOCS_FEEDBACK_ENDPOINT` is set. The user is shown the exact report and must approve it before anything is sent; clients that cannot ask the user (no MCP elicitation support) send nothing.
+Reports a problem with an AWS documentation page. Available only when `AWS_DOCS_FEEDBACK_ENDPOINT` is set. The user is shown the exact report and the endpoint host it goes to, and must approve it before anything is sent; clients that cannot ask the user (no MCP elicitation support) send nothing.
 
 ```python
 report_documentation_issue(page_url: str, reason: str, task: str | None = None) -> str
 ```
+
+`reason` is one of `missing-step`, `wrong-parameter`, `outdated`, `broken-link`, `contradicts-api` or `other`. `page_url` must be on `docs.aws.amazon.com` or `docs.aws.com`.
+
+The endpoint receives one `POST` per approved report, with this JSON body:
+
+| Field | Description |
+|-------|-------------|
+| `reason` | One of the reasons above |
+| `pageUrl` | The page URL, without query, fragment or trailing slash |
+| `task` | What the agent was doing and what went wrong, at most 1,000 bytes. Omitted when empty |
+| `sessionId` | A random ID for this server process |
+| `clientName`, `clientVersion` | The MCP client's self-reported name and version, or `unknown` |
+
+Any 2xx response means the report was accepted. A 3xx or 401 means sign-in is needed (see `AWS_DOCS_FEEDBACK_AUTH_COMMAND`); any other status is shown to the agent as a failure.
 
 ### get_available_services (China only)
 

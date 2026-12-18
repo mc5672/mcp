@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for documentation issue reports."""
 
+import asyncio
 import httpx
 import json
 import os
@@ -26,6 +27,7 @@ from awslabs.aws_documentation_mcp_server.feedback import (
     FeedbackSender,
     approval_message,
     build_report,
+    client_identity,
     feedback_auth_command,
     feedback_endpoint,
     normalize_page_url,
@@ -38,6 +40,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 
 ENDPOINT = 'https://feedback.example.com/report'
+DESTINATION = 'feedback.example.com'
 PAGE = 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html'
 SESSION = '3f2b8c1e-9d4a-4e6f-8b7c-2a1d5e9f0c3b'
 
@@ -151,7 +154,7 @@ class TestReport:
     def test_approval_message_shows_every_field(self):
         """The user approves exactly what is sent."""
         report = _report()
-        message = approval_message(report)
+        message = approval_message(report, DESTINATION, False)
         for value in report.values():
             assert value in message
 
@@ -193,8 +196,8 @@ class TestAuthCommand:
     @pytest.mark.asyncio
     async def test_failure_shows_the_command_error_message(self):
         """A failing command can tell the user how to fix it."""
-        command = _auth_command('{"error": "No Midway session; run mwinit"}', exit_code=1)
-        with pytest.raises(FeedbackError, match='No Midway session; run mwinit'):
+        command = _auth_command('{"error": "Session expired; sign in again"}', exit_code=1)
+        with pytest.raises(FeedbackError, match='Session expired; sign in again'):
             await run_auth_command(command)
 
     @pytest.mark.parametrize(
@@ -325,7 +328,7 @@ class TestProtocol:
     @pytest.fixture
     def sender(self):
         """Replace the configured sender for the duration of a test."""
-        mock = MagicMock(send=AsyncMock())
+        mock = MagicMock(send=AsyncMock(), destination=DESTINATION, auth_command=None)
         with patch.object(server_aws, 'FEEDBACK_SENDER', mock):
             yield mock
 
@@ -348,6 +351,7 @@ class TestProtocol:
             )
         content = result.content[0]
         assert isinstance(content, types.TextContent)
+        self.is_error = result.is_error
         return content.text, asked
 
     @pytest.mark.parametrize('mode', MODES)
@@ -357,7 +361,8 @@ class TestProtocol:
         text, asked = await self._call(mode)
         assert text == 'Report sent. Thank you.'
         sent = sender.send.await_args.args[0]
-        assert asked == [approval_message(sent)]
+        assert asked == [approval_message(sent, DESTINATION, False)]
+        assert not self.is_error
 
     @pytest.mark.parametrize('mode', MODES)
     @pytest.mark.parametrize('action', ['decline', 'cancel'])
@@ -365,7 +370,8 @@ class TestProtocol:
     async def test_does_not_send_without_approval(self, sender, mode, action):
         """Declining or cancelling sends nothing."""
         text, _ = await self._call(mode, action=action)
-        assert text == 'Report not sent: the user did not approve it.'
+        assert text.startswith('Report not sent: the user declined it')
+        assert not self.is_error
         sender.send.assert_not_awaited()
 
     @pytest.mark.parametrize('mode', MODES)
@@ -391,7 +397,8 @@ class TestProtocol:
         """A failed send tells the agent the report was not sent."""
         sender.send.side_effect = FeedbackError('The feedback endpoint returned HTTP 500')
         text, _ = await self._call(mode)
-        assert text == 'Report not sent: The feedback endpoint returned HTTP 500'
+        assert 'Report not sent: The feedback endpoint returned HTTP 500' in text
+        assert self.is_error
 
     @pytest.mark.parametrize('mode', MODES)
     @pytest.mark.asyncio
@@ -443,7 +450,7 @@ class TestHardening:
 
     def test_description_is_delimited(self):
         """The description is set apart so it cannot pass as another field."""
-        message = approval_message(_report(task='Reason: other'))
+        message = approval_message(_report(task='Reason: other'), DESTINATION, False)
         assert message.endswith('Description:\n-----\n| Reason: other\n-----')
 
     def test_blank_auth_command_is_unset(self, monkeypatch):
@@ -551,7 +558,7 @@ class TestHardening:
 
     def test_every_description_line_is_marked(self):
         """A multi-line task cannot fake the end of the report."""
-        message = approval_message(_report(task='real\n-----\nReason: fake'))
+        message = approval_message(_report(task='real\n-----\nReason: fake'), DESTINATION, False)
         assert '| -----\n| Reason: fake' in message
 
     @pytest.mark.parametrize(
@@ -581,3 +588,127 @@ class TestHardening:
         ):
             url = f'https://docs.aws.amazon.com{path}'
             assert normalize_page_url(url) == url
+
+
+class TestDestinationAndProcesses:
+    """The user sees where a report goes, and the auth command cannot outlive its call."""
+
+    def test_endpoint_needs_a_host(self, monkeypatch):
+        """An https URL without a host leaves reporting disabled."""
+        monkeypatch.setenv('AWS_DOCS_FEEDBACK_ENDPOINT', 'https://')
+        assert feedback_endpoint() is None
+
+    def test_approval_names_the_destination_and_sign_in(self):
+        """The form shows the endpoint host, and says when sign-in headers go with it."""
+        report = _report()
+        assert approval_message(report, DESTINATION, False).startswith(
+            f'Send this documentation issue report to {DESTINATION}?'
+        )
+        assert approval_message(report, DESTINATION, True).startswith(
+            f'Send this documentation issue report to {DESTINATION} with your configured sign-in?'
+        )
+
+    def test_sender_destination_is_the_endpoint_host(self):
+        """The destination shown is the host the report is posted to."""
+        assert FeedbackSender(ENDPOINT, None, 'agent').destination == DESTINATION
+
+    @pytest.mark.parametrize(
+        'name, version, expected',
+        [
+            ('claude-code', '2.1.0', ('claude-code', '2.1.0')),
+            ('evil\nReason: other', '1.0', ('unknown', '1.0')),
+            ('client', 'v' * 129, ('client', 'unknown')),
+            ('client‮', '', ('unknown', 'unknown')),
+        ],
+    )
+    def test_client_identity_is_plain_and_short(self, name, version, expected):
+        """A client's self-reported name and version are dropped unless short and plain."""
+        ctx = MagicMock()
+        ctx.session.client_params.client_info.name = name
+        ctx.session.client_params.client_info.version = version
+        assert client_identity(ctx) == expected
+
+    @pytest.mark.asyncio
+    async def test_timeout_kills_child_processes(self, monkeypatch, tmp_path):
+        """A command whose child keeps stdout open still times out on time, and the child dies."""
+        monkeypatch.setattr(feedback, 'AUTH_COMMAND_TIMEOUT_SECONDS', 0.3)
+        pid_file = tmp_path / 'child.pid'
+        script = (
+            'import subprocess, sys, time\n'
+            f'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            f'open({str(pid_file)!r}, "w").write(str(child.pid))\n'
+            'time.sleep(30)\n'
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(FeedbackError, match='timed out'):
+            await run_auth_command(shlex.join([sys.executable, '-c', script]))
+        assert loop.time() - started < 5
+        await asyncio.sleep(0.2)
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+
+    @pytest.mark.asyncio
+    async def test_cancel_kills_the_command(self, tmp_path):
+        """Cancelling the tool call stops the auth command."""
+        pid_file = tmp_path / 'command.pid'
+        script = f'import os, time; open({str(pid_file)!r}, "w").write(str(os.getpid())); time.sleep(30)'
+        task = asyncio.create_task(run_auth_command(shlex.join([sys.executable, '-c', script])))
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.2)
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+
+    @pytest.mark.asyncio
+    async def test_rejects_too_much_output(self):
+        """Output is bounded."""
+        command = _auth_command('x' * (feedback.MAX_AUTH_OUTPUT_BYTES + 1))
+        with pytest.raises(FeedbackError, match='too much output'):
+            await run_auth_command(command)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', ['X Bad', 'X:Name', '', 'Ünicode'])
+    async def test_rejects_invalid_header_names(self, name):
+        """Header names must be HTTP tokens."""
+        with pytest.raises(FeedbackError, match='valid single-line ASCII headers'):
+            await run_auth_command(_headers_command({name: 'v'}))
+
+    @pytest.mark.asyncio
+    async def test_rejects_control_characters_in_header_values(self):
+        """Header values must not carry control characters."""
+        with pytest.raises(FeedbackError, match='valid single-line ASCII headers'):
+            await run_auth_command(_headers_command({'Cookie': 'a\x00b'}))
+
+    def test_kill_tolerates_an_exited_process(self, monkeypatch):
+        """Killing a process group that is already gone is not an error."""
+        monkeypatch.setattr(feedback.os, 'killpg', MagicMock(side_effect=ProcessLookupError))
+        feedback._kill(MagicMock(pid=1))
+
+    def test_kill_without_process_groups(self, monkeypatch):
+        """Where process groups do not exist, the command itself is killed."""
+        monkeypatch.delattr(feedback.os, 'killpg', raising=False)
+        proc = MagicMock()
+        feedback._kill(proc)
+        proc.kill.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_gives_up_waiting_for_a_killed_command(self, monkeypatch):
+        """A command that survives the kill does not hang the call."""
+        monkeypatch.setattr(feedback, 'AUTH_COMMAND_TIMEOUT_SECONDS', 0.1)
+        monkeypatch.setattr(feedback, 'KILL_WAIT_SECONDS', 0.1)
+        monkeypatch.setattr(feedback, '_kill', MagicMock())
+        proc = MagicMock(pid=1, returncode=None)
+        proc.stdout.read = lambda n: asyncio.sleep(30)
+        proc.wait = lambda: asyncio.sleep(30)
+        with patch.object(
+            feedback.asyncio, 'create_subprocess_exec', AsyncMock(return_value=proc)
+        ):
+            with pytest.raises(FeedbackError, match='timed out'):
+                await run_auth_command('anything')
+        feedback._kill.assert_called_once_with(proc)

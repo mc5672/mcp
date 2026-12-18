@@ -65,6 +65,7 @@ from mcp.server.mcpserver import (
     Resolve,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 from typing import Annotated, Any, Dict, List, Optional, Type, TypeVar
 
@@ -779,7 +780,11 @@ def request_approval(
             'Report not sent: this client cannot ask the user to approve it. Share the problem '
             'with the user instead.'
         )
-    return approval_request(report)
+    return approval_request(
+        report,
+        FEEDBACK_SENDER.destination,  # type: ignore[union-attr]
+        bool(FEEDBACK_SENDER.auth_command),  # type: ignore[union-attr]
+    )
 
 
 async def report_documentation_issue(
@@ -799,7 +804,13 @@ async def report_documentation_issue(
     Use this tool when an AWS documentation page failed you: a documented step is missing, a
     parameter or command no longer works, the content is outdated, a link is broken, or the page
     contradicts the API. The user sees the exact report and must approve it before anything is
-    sent.
+    sent, so tell the user what you are about to report before calling it.
+
+    Do not use it for:
+    - Problems in the user's own code, configuration or account
+    - AWS service bugs, outages or support requests
+    - Pages that are correct but do not cover what the user wanted
+    - A page and problem you already reported in this session
 
     ## Reasons
 
@@ -827,14 +838,16 @@ async def report_documentation_issue(
         Whether the report was sent
     """
     if not isinstance(approval, AcceptedElicitation):
-        return 'Report not sent: the user did not approve it.'
+        return (
+            'Report not sent: the user declined it, or their client could not show the approval '
+            'form. Do not report it again unless the user asks.'
+        )
     report = _report(ctx, page_url, reason, task)
     try:
         await FEEDBACK_SENDER.send(report)  # type: ignore[union-attr]
     except FeedbackError as e:
         logger.warning(f'Documentation issue report not sent: {e}')
-        await ctx.error(str(e))
-        return f'Report not sent: {e}'
+        raise ToolError(f'Report not sent: {e}')
     return 'Report sent. Thank you.'
 
 
@@ -845,7 +858,15 @@ FEEDBACK_SENDER = (
     else None
 )
 if FEEDBACK_SENDER:
-    mcp.tool()(report_documentation_issue)
+    mcp.tool(
+        annotations=ToolAnnotations(
+            title='Report a documentation issue',
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )(report_documentation_issue)
 
 
 def main():

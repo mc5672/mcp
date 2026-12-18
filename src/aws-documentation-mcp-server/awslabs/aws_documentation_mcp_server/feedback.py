@@ -16,6 +16,7 @@
 Disabled unless AWS_DOCS_FEEDBACK_ENDPOINT is set. AWS_DOCS_FEEDBACK_AUTH_COMMAND optionally names a
 command that prints {"headers": {...}} to stdout; those headers are added to the report request. On
 failure the command may exit non-zero and print {"error": "..."} to tell the user how to fix it.
+The command line is split with POSIX shell quoting and run without a shell.
 """
 
 import asyncio
@@ -24,6 +25,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import unicodedata
 from loguru import logger
 from mcp.server.mcpserver import Context, Elicit
@@ -37,6 +39,9 @@ AUTH_COMMAND_ENV = 'AWS_DOCS_FEEDBACK_AUTH_COMMAND'
 MAX_TASK_BYTES = 1000
 MAX_PAGE_URL_LENGTH = 512
 AUTH_COMMAND_TIMEOUT_SECONDS = 60
+MAX_AUTH_OUTPUT_BYTES = 64 * 1024
+KILL_WAIT_SECONDS = 5
+MAX_CLIENT_FIELD_LENGTH = 128
 MAX_AUTH_ERROR_LENGTH = 200
 REQUEST_TIMEOUT_SECONDS = 10
 INPUT_REQUIRED_VERSION = '2026-07-28'
@@ -76,6 +81,7 @@ _INVISIBLE_RANGES = (
 _HIDDEN_CATEGORIES = ('Cc', 'Cf', 'Co', 'Cn', 'Cs', 'Zl', 'Zp')
 _PAGE_PATH = re.compile(r'(/[A-Za-z0-9._-]{1,128}){1,12}')
 _LONG_DIGIT_RUN = re.compile(r'[0-9]{10,}')
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 def _is_hidden(c: str) -> bool:
@@ -94,8 +100,9 @@ def feedback_endpoint() -> Optional[str]:
     endpoint = os.getenv(ENDPOINT_ENV, '').strip()
     if not endpoint:
         return None
-    if urlsplit(endpoint).scheme != 'https':
-        logger.warning(f'Ignoring {ENDPOINT_ENV}: it must be an https URL')
+    parts = urlsplit(endpoint)
+    if parts.scheme != 'https' or not parts.hostname:
+        logger.warning(f'Ignoring {ENDPOINT_ENV}: it must be an https URL with a host')
         return None
     return endpoint
 
@@ -150,12 +157,13 @@ def build_report(
     return report
 
 
-def approval_message(report: Dict[str, str]) -> str:
-    """Return the exact report, as the user sees it before approving."""
+def approval_message(report: Dict[str, str], destination: str, signed_in: bool) -> str:
+    """Return the exact report and where it goes, as the user sees it before approving."""
     # Every description line is marked, so the text cannot pass itself off as another field.
     description = '\n'.join(f'| {line}' for line in report.get('task', '(none)').split('\n'))
+    sign_in = ' with your configured sign-in' if signed_in else ''
     return (
-        'Send this documentation issue report to AWS?\n\n'
+        f'Send this documentation issue report to {destination}{sign_in}?\n\n'
         f'Page: {report["pageUrl"]}\n'
         f'Reason: {report["reason"]}\n'
         f'Client: {report["clientName"]} {report["clientVersion"]}\n'
@@ -167,11 +175,20 @@ def approval_message(report: Dict[str, str]) -> str:
     )
 
 
+def _client_field(value: Optional[str]) -> str:
+    # Self-reported by the client, so it is shown and sent only when short and plain.
+    if not value or len(value) > MAX_CLIENT_FIELD_LENGTH or _has_hidden_characters(value, False):
+        return 'unknown'
+    return value
+
+
 def client_identity(ctx: Context) -> tuple[str, str]:
     """Return the MCP client's self-reported name and version."""
     params = ctx.session.client_params
     info = params.client_info if params else None
-    return (info.name if info else 'unknown'), (info.version if info else 'unknown')
+    return _client_field(info.name if info else None), _client_field(
+        info.version if info else None
+    )
 
 
 def supports_approval(ctx: Context) -> bool:
@@ -185,9 +202,11 @@ def supports_approval(ctx: Context) -> bool:
     return (ctx.protocol_version or '') >= INPUT_REQUIRED_VERSION or ctx.session.can_send_request
 
 
-def approval_request(report: Dict[str, str]) -> Elicit[Approval]:
+def approval_request(
+    report: Dict[str, str], destination: str, signed_in: bool
+) -> Elicit[Approval]:
     """Return the form that shows the user the exact report."""
-    return Elicit(approval_message(report), Approval)
+    return Elicit(approval_message(report, destination, signed_in), Approval)
 
 
 def _auth_error_message(stdout: bytes) -> Optional[str]:
@@ -210,10 +229,31 @@ def _valid_header(name: object, value: object) -> bool:
     return (
         isinstance(name, str)
         and isinstance(value, str)
-        and name.isascii()
-        and value.isascii()
-        and not any(c in name + value for c in '\r\n')
+        and _HEADER_NAME.fullmatch(name) is not None
+        and all(' ' <= c <= '~' or c == '\t' for c in value)
     )
+
+
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    """Kill the command and anything it started, which may still hold its stdout open."""
+    try:
+        if hasattr(os, 'killpg'):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+async def _read_output(proc: asyncio.subprocess.Process) -> bytes:
+    assert proc.stdout is not None
+    output = b''
+    while chunk := await proc.stdout.read(65536):
+        output += chunk
+        if len(output) > MAX_AUTH_OUTPUT_BYTES:
+            raise FeedbackError('The feedback auth command printed too much output')
+    await proc.wait()
+    return output
 
 
 async def run_auth_command(command: str) -> Dict[str, str]:
@@ -228,15 +268,22 @@ async def run_auth_command(command: str) -> Dict[str, str]:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
         )
     except (OSError, ValueError, IndexError) as e:
         raise FeedbackError(f'The feedback auth command could not run: {type(e).__name__}')
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), AUTH_COMMAND_TIMEOUT_SECONDS)
+        stdout = await asyncio.wait_for(_read_output(proc), AUTH_COMMAND_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
         raise FeedbackError('The feedback auth command timed out')
+    finally:
+        # Also runs when the tool call is cancelled.
+        if proc.returncode is None:
+            _kill(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), KILL_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
     if proc.returncode != 0:
         # Only an explicit error message is shown; anything else printed may carry credentials.
         message = _auth_error_message(stdout)
@@ -251,7 +298,7 @@ async def run_auth_command(command: str) -> Dict[str, str]:
     except (ValueError, KeyError, TypeError):
         raise FeedbackError('The feedback auth command did not print {"headers": {...}}')
     if not isinstance(headers, dict) or not all(_valid_header(k, v) for k, v in headers.items()):
-        raise FeedbackError('The feedback auth command must print single-line ASCII headers')
+        raise FeedbackError('The feedback auth command must print valid single-line ASCII headers')
     return {k: v for k, v in headers.items() if k.lower() not in RESERVED_HEADERS}
 
 
@@ -264,10 +311,18 @@ class FeedbackSender:
         self.auth_command = auth_command
         self.user_agent = user_agent
         self._auth_headers: Optional[Dict[str, str]] = None
+        self._auth_lock = asyncio.Lock()
+
+    @property
+    def destination(self) -> str:
+        """The endpoint's host, which the user sees before approving."""
+        return urlsplit(self.endpoint).hostname or self.endpoint
 
     async def _headers(self, refresh: bool) -> Dict[str, str]:
-        if self.auth_command and (refresh or self._auth_headers is None):
-            self._auth_headers = await run_auth_command(self.auth_command)
+        if self.auth_command:
+            async with self._auth_lock:
+                if refresh or self._auth_headers is None:
+                    self._auth_headers = await run_auth_command(self.auth_command)
         return {
             **(self._auth_headers or {}),
             'Content-Type': 'application/json',
